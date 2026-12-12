@@ -161,22 +161,23 @@ test "--infer splits a batch a server refuses for its size, and names only what 
     try std.testing.expectEqual(whole.term, split.term);
     try expectOutput(split.stdout, &.{"(jev-latest is 95% sure)"}, &.{"could not judge"});
     try expectOutput(split.stderr, &.{}, &.{ "too large for one request", "could not judge" });
-    // Every batch it was sent fits what the server takes, and it took more than one to ask it. A
-    // plain function carries more questions than the server takes in one request, so the first
-    // batch is the refused one and each batch after it fits; a client that sent the whole batch
-    // would be refused it and have this unit named too large.
+    // The log records what was sent, not what the server made of it, so a batch the server
+    // refused is indistinguishable from one it took. What holds whatever order the batches land
+    // in is that a plain function carries more questions than the server takes in one request,
+    // yet only one attempt at the unit goes past what the server takes; a client that kept
+    // sending the whole unit would be refused it and have this unit named too large.
     const requests = try project.tmp.dir.readFileAlloc(io, "requests.log", arena, .unlimited);
     var batches: usize = 0;
-    var largest: usize = 0;
+    var over: usize = 0;
     var asked = std.mem.tokenizeScalar(u8, requests, '\n');
     while (asked.next()) |request| {
         const logged = try std.json.parseFromSliceLeaky(struct { function: []const u8, questions: []const []const u8 }, arena, request, .{ .ignore_unknown_fields = true });
         if (std.mem.indexOf(u8, logged.function, "def smallpack") == null) continue;
         batches += 1;
-        if (batches > 1 and logged.questions.len > largest) largest = logged.questions.len;
+        if (logged.questions.len > 32) over += 1;
     }
     try std.testing.expect(batches > 1);
-    try std.testing.expect(largest <= 32);
+    try std.testing.expectEqual(@as(usize, 1), over);
 }
 
 test "--infer stops asking once a request fails before the server has answered any" {
