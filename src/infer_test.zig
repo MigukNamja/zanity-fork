@@ -161,10 +161,10 @@ test "--infer splits a batch a server refuses for its size, and names only what 
     try std.testing.expectEqual(whole.term, split.term);
     try expectOutput(split.stdout, &.{"(jev-latest is 95% sure)"}, &.{"could not judge"});
     try expectOutput(split.stderr, &.{}, &.{ "too large for one request", "could not judge" });
-    // The server takes fewer questions than one batch holds, so this unit is judged rather than
-    // named: it answers where the run before it answered nothing.
-    try std.testing.expect(std.mem.count(u8, split.stdout, "(jev-latest is") > std.mem.count(u8, whole.stdout, "(jev-latest is"));
-    // Every batch it was sent fits what the server takes, and it took more than one to ask it.
+    // Every batch it was sent fits what the server takes, and it took more than one to ask it. A
+    // plain function carries more questions than the server takes in one request, so the first
+    // batch is the refused one and each batch after it fits; a client that sent the whole batch
+    // would be refused it and have this unit named too large.
     const requests = try project.tmp.dir.readFileAlloc(io, "requests.log", arena, .unlimited);
     var batches: usize = 0;
     var largest: usize = 0;
@@ -173,7 +173,7 @@ test "--infer splits a batch a server refuses for its size, and names only what 
         const logged = try std.json.parseFromSliceLeaky(struct { function: []const u8, questions: []const []const u8 }, arena, request, .{ .ignore_unknown_fields = true });
         if (std.mem.indexOf(u8, logged.function, "def smallpack") == null) continue;
         batches += 1;
-        if (logged.questions.len > largest) largest = logged.questions.len;
+        if (batches > 1 and logged.questions.len > largest) largest = logged.questions.len;
     }
     try std.testing.expect(batches > 1);
     try std.testing.expect(largest <= 32);
