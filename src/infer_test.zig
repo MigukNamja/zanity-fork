@@ -159,7 +159,7 @@ test "--infer splits a batch a server refuses for its size, and names only what 
     try project.tmp.dir.writeFile(io, .{ .sub_path = "smallpack.py", .data = "def smallpack(x):\n    # mock: small-pack\n    return x + 1\n" });
     const split = try project.checkInferring(arena, io);
     try std.testing.expectEqual(whole.term, split.term);
-    try expectOutput(split.stdout, &.{"(jev-latest is 95% sure)"}, &.{ "could not judge" });
+    try expectOutput(split.stdout, &.{"(jev-latest is 95% sure)"}, &.{"could not judge"});
     try expectOutput(split.stderr, &.{}, &.{ "too large for one request", "could not judge" });
     // The server takes fewer questions than one batch holds, so this unit is judged rather than
     // named: it answers where the run before it answered nothing.
