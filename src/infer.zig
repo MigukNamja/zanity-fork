@@ -466,7 +466,7 @@ fn tooLarge(job: *const Job, err: anyerror) bool {
 
 /// Writes the answers the server returned into the slots that batch named. A question the server
 /// didn't answer is left unanswered rather than asked forever.
-fn record(sent: []AnswerSlot, answers: []const tai.types.NamedAnswer) void {
+fn record(sent: []AnswerSlot, answers: []const tai.NamedAnswer) void {
     for (answers) |named| {
         const p = switch (named.answer) {
             .noul => |n| n.noul,
