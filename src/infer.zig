@@ -45,6 +45,9 @@ const Job = struct {
     too_large: bool = false,
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
+    /// How many questions this unit's last request got away with carrying. The server charges the
+    /// unit's state once per question, so a batch it refused once is not sent again at that size.
+    pack: usize = max_request_questions,
     /// What the HTTP client recorded when a request failed. tai calls these its diagnostics; in
     /// zanity a diagnostic is a finding within one document, so the field says what it holds.
     client_errors: tai.Client.Diagnostics = .{},
@@ -274,10 +277,16 @@ pub const Inference = struct {
 
     /// Asks up to max_request_questions unanswered questions from `start` in one request, and
     /// returns where the next request starts.
+    ///
+    /// A server charges a request once per question, re-counting the unit's state for every
+    /// question in the batch, so a large state leaves room for few. A request the server refuses
+    /// for its size goes again with half the questions, and only a unit that does not fit as a
+    /// single question is too large to send.
     fn askFrom(self: *Inference, job: *Job, start: usize, semaphore: *Io.Semaphore) !usize {
         const slots = self.slotsOf(job);
         if (start >= slots.len) assert.panic("{s}: asking from slot {d} of {d}; start from a slot inside the pool", .{ job.unit.path, start, slots.len });
         var questions: [max_request_questions]tai.NamedQuestion = undefined;
+        var ends: [max_request_questions]usize = undefined;
         var count: usize = 0;
         var next = start;
         while (next < slots.len and count < max_request_questions) : (next += 1) {
@@ -285,34 +294,49 @@ pub const Inference = struct {
             if (slot.answer != null or slot.known) continue;
             const rule = slot.rule;
             questions[count] = .{ .name = rule.name, .question = .{ .noul = .{ .instructions = .{ .text = rule.question } } } };
+            ends[count] = next + 1;
             count += 1;
         }
-        const sent = slots[start..next];
+        if (count == 0) assert.panic("{s}: a request from slot {d} carried no questions; call askFrom() only for a unit with questions left", .{ job.unit.path, start });
         semaphore.waitUncancelable(self.io);
         defer semaphore.post(self.io);
-        if (self.stopped.load(.monotonic)) return error.Stopped;
-        var response = try self.client.systemOne(.{ .state = .{ .raw = job.state }, .questions = questions[0..count] }, .{ .diagnostics = &job.client_errors });
-        defer response.deinit();
-        self.acked.store(true, .monotonic);
-        const usage = response.value.usage;
-        job.input_tokens += usage.input_tokens;
-        job.output_tokens += usage.output_tokens;
-        for (response.value.answers) |named| {
-            const p = switch (named.answer) {
-                .noul => |n| n.noul,
-                else => continue,
+        var size = @min(count, job.pack);
+        while (true) {
+            if (self.stopped.load(.monotonic)) return error.Stopped;
+            // What each attempt reports belongs to the request just sent: a status left from a
+            // refused batch would let a later failure read as a size refusal, and a unit would go
+            // unasked.
+            job.client_errors.deinit();
+            const sent = slots[start..ends[size - 1]];
+            var response = self.client.systemOne(.{ .state = .{ .raw = job.state }, .questions = questions[0..size] }, .{ .diagnostics = &job.client_errors }) catch |err| {
+                if (size > 1 and sizeRefusal(job.client_errors, err)) {
+                    size /= 2;
+                    continue;
+                }
+                return err;
             };
-            for (sent) |*slot| {
-                if (std.mem.eql(u8, slot.rule.name, named.name)) slot.answer = p;
+            defer response.deinit();
+            job.pack = size;
+            self.acked.store(true, .monotonic);
+            const usage = response.value.usage;
+            job.input_tokens += usage.input_tokens;
+            job.output_tokens += usage.output_tokens;
+            for (response.value.answers) |named| {
+                const p = switch (named.answer) {
+                    .noul => |n| n.noul,
+                    else => continue,
+                };
+                for (sent) |*slot| {
+                    if (std.mem.eql(u8, slot.rule.name, named.name)) slot.answer = p;
+                }
             }
+            // A question the server didn't answer is left unanswered rather than asked forever.
+            for (sent) |*slot| if (slot.answer == null) {
+                slot.known = true;
+            };
+            try self.keep(job, sent);
+            return ends[size - 1];
         }
-        // A question the server didn't answer is left unanswered rather than asked forever.
-        for (sent) |*slot| if (slot.answer == null) {
-            slot.known = true;
-        };
-        if (count == 0) assert.panic("{s}: a request from slot {d} carried no questions; call askFrom() only for a unit with questions left", .{ job.unit.path, start });
-        try self.keep(job, sent);
-        return next;
     }
 
     /// Stores the fresh answers from one response before its request ends, so a run that is
@@ -445,15 +469,23 @@ pub const Inference = struct {
     }
 };
 
-/// Whether the server refused a request for its size: HTTP 413, Jev's max_tokens_exceeded, or a
-/// System One server naming an "N-token limit" a request went past. Both halves are wanted: a 400
-/// mentioning "api-token" says nothing about size, and skipping it would lose a unit silently.
+/// Whether a request was refused for its size: HTTP 413, Jev's max_tokens_exceeded, or a System
+/// One server naming an "N-token limit" a request went past. Both halves are wanted: a 400
+/// mentioning "api-token" says nothing about size, and splitting or skipping on it would lose a
+/// unit silently.
+fn sizeRefusal(d: tai.Client.Diagnostics, err: anyerror) bool {
+    if (d.status == .payload_too_large) return true;
+    const named = std.mem.indexOf(u8, d.body, "-token") != null and std.mem.indexOf(u8, d.body, "limit") != null;
+    return err == error.BadRequest and (std.mem.indexOf(u8, d.body, "max_tokens_exceeded") != null or named);
+}
+
+/// Whether the server refused a unit for its size even sent as one question, which no smaller
+/// request can undo: its questions were not asked, and the rest of the run carries on.
 fn tooLarge(job: *const Job, err: anyerror) bool {
     if (job.failed == null) assert.panic("{s}: asking whether '{s}' was too large to send, though its request succeeded; call tooLarge() only after a failed request", .{ job.unit.path, job.unit.name });
     const d = job.client_errors;
     if (d.status == .payload_too_large) return true;
-    const named = std.mem.indexOf(u8, d.body, "-token") != null and std.mem.indexOf(u8, d.body, "limit") != null;
-    const refused = err == error.BadRequest and (std.mem.indexOf(u8, d.body, "max_tokens_exceeded") != null or named);
+    const refused = sizeRefusal(d, err);
     if (refused and d.status != .bad_request) assert.panic("{s}: '{s}' was refused as too large with HTTP {d}, not 400; tai reports BadRequest only for 400", .{ job.unit.path, job.unit.name, if (d.status) |s| @backingInt(s) else 0 });
     return refused;
 }

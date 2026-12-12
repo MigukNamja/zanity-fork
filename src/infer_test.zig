@@ -143,6 +143,38 @@ test "--infer skips only a System One refusal that names a token limit, and stop
     try expectOutput(tricky.stderr, &.{ "could not judge", "unexpected token at position 12" }, &.{});
 }
 
+test "--infer splits a batch a server refuses for its size, and names only what one question cannot carry" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var project = try InferRun.initInferRun(arena, io);
+    defer project.tmp.cleanup();
+    defer project.mock.child.kill(io);
+    const whole = try project.checkInferring(arena, io);
+    try project.tmp.dir.writeFile(io, .{ .sub_path = "smallpack.py", .data = "def smallpack(x):\n    # mock: small-pack\n    return x + 1\n" });
+    const split = try project.checkInferring(arena, io);
+    try std.testing.expectEqual(whole.term, split.term);
+    try expectOutput(split.stdout, &.{ "(jev-latest is 95% sure)" }, &.{"could not judge"});
+    try expectOutput(split.stderr, &.{}, &.{ "too large for one request", "could not judge" });
+    // The server takes fewer questions than one batch holds, so this unit is judged rather than
+    // named: it answers where the run before it answered nothing.
+    try std.testing.expect(std.mem.count(u8, split.stdout, "(jev-latest is") > std.mem.count(u8, whole.stdout, "(jev-latest is"));
+    // Every batch it was sent fits what the server takes, and it took more than one to ask it.
+    const requests = try project.tmp.dir.readFileAlloc(io, "requests.log", arena, .unlimited);
+    var batches: usize = 0;
+    var largest: usize = 0;
+    var asked = std.mem.tokenizeScalar(u8, requests, '\n');
+    while (asked.next()) |request| {
+        const logged = try std.json.parseFromSliceLeaky(struct { function: []const u8, questions: []const []const u8 }, arena, request, .{ .ignore_unknown_fields = true });
+        if (std.mem.indexOf(u8, logged.function, "def smallpack") == null) continue;
+        batches += 1;
+        if (logged.questions.len > largest) largest = logged.questions.len;
+    }
+    try std.testing.expect(batches > 1);
+    try std.testing.expect(largest <= 32);
+}
+
 test "--infer stops asking once a request fails before the server has answered any" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
