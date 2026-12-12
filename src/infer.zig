@@ -17,6 +17,7 @@ const store = @import("store.zig");
 const store_failure = @import("store_failure.zig");
 const language = @import("language.zig");
 const scope = @import("infer_questions.zig");
+const refusal = @import("refusal.zig");
 /// How often --infer progress is redrawn.
 const progress_ms = 100;
 /// A day of progress redraws, the longest one run is watched.
@@ -309,7 +310,7 @@ pub const Inference = struct {
             job.client_errors.deinit();
             const sent = slots[start..ends[size - 1]];
             var response = self.client.systemOne(.{ .state = .{ .raw = job.state }, .questions = questions[0..size] }, .{ .diagnostics = &job.client_errors }) catch |err| {
-                if (size > 1 and sizeRefusal(job.client_errors, err)) {
+                if (size > 1 and refusal.request(job.client_errors, err)) {
                     size /= 2;
                     continue;
                 }
@@ -321,19 +322,7 @@ pub const Inference = struct {
             const usage = response.value.usage;
             job.input_tokens += usage.input_tokens;
             job.output_tokens += usage.output_tokens;
-            for (response.value.answers) |named| {
-                const p = switch (named.answer) {
-                    .noul => |n| n.noul,
-                    else => continue,
-                };
-                for (sent) |*slot| {
-                    if (std.mem.eql(u8, slot.rule.name, named.name)) slot.answer = p;
-                }
-            }
-            // A question the server didn't answer is left unanswered rather than asked forever.
-            for (sent) |*slot| if (slot.answer == null) {
-                slot.known = true;
-            };
+            record(sent, response.value.answers);
             try self.keep(job, sent);
             return ends[size - 1];
         }
@@ -469,25 +458,27 @@ pub const Inference = struct {
     }
 };
 
-/// Whether a request was refused for its size: HTTP 413, Jev's max_tokens_exceeded, or a System
-/// One server naming an "N-token limit" a request went past. Both halves are wanted: a 400
-/// mentioning "api-token" says nothing about size, and splitting or skipping on it would lose a
-/// unit silently.
-fn sizeRefusal(d: tai.Client.Diagnostics, err: anyerror) bool {
-    if (d.status == .payload_too_large) return true;
-    const named = std.mem.indexOf(u8, d.body, "-token") != null and std.mem.indexOf(u8, d.body, "limit") != null;
-    return err == error.BadRequest and (std.mem.indexOf(u8, d.body, "max_tokens_exceeded") != null or named);
+/// Whether the server refused this unit for its size even sent as a single question, which no
+/// smaller batch can undo: its questions were not asked, and the rest of the run carries on.
+fn tooLarge(job: *const Job, err: anyerror) bool {
+    return refusal.unit(job.unit.path, job.unit.name, .{ .err = err, .asked = job.failed != null, .d = job.client_errors });
 }
 
-/// Whether the server refused a unit for its size even sent as one question, which no smaller
-/// request can undo: its questions were not asked, and the rest of the run carries on.
-fn tooLarge(job: *const Job, err: anyerror) bool {
-    if (job.failed == null) assert.panic("{s}: asking whether '{s}' was too large to send, though its request succeeded; call tooLarge() only after a failed request", .{ job.unit.path, job.unit.name });
-    const d = job.client_errors;
-    if (d.status == .payload_too_large) return true;
-    const refused = sizeRefusal(d, err);
-    if (refused and d.status != .bad_request) assert.panic("{s}: '{s}' was refused as too large with HTTP {d}, not 400; tai reports BadRequest only for 400", .{ job.unit.path, job.unit.name, if (d.status) |s| @backingInt(s) else 0 });
-    return refused;
+/// Writes the answers the server returned into the slots that batch named. A question the server
+/// didn't answer is left unanswered rather than asked forever.
+fn record(sent: []AnswerSlot, answers: []const tai.types.NamedAnswer) void {
+    for (answers) |named| {
+        const p = switch (named.answer) {
+            .noul => |n| n.noul,
+            else => continue,
+        };
+        for (sent) |*slot| {
+            if (std.mem.eql(u8, slot.rule.name, named.name)) slot.answer = p;
+        }
+    }
+    for (sent) |*slot| if (slot.answer == null) {
+        slot.known = true;
+    };
 }
 
 /// What to do about a request that failed, by what the server or connection said.

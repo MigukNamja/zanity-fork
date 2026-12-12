@@ -50,6 +50,27 @@ LOG_LOCK = threading.Lock()
 # Never set: the request MOCK_TYPESAFE_HANG names waits on it until the mock exits.
 NEVER = threading.Event()
 REQUESTS = [0]
+PACKED_LIMIT = {"error": "request exceeds the 16384-token packed limit"}
+# What each `mock:` marker makes the server answer with. A table rather than a branch each, so a
+# client's reading of one refusal is checked against the next without lengthening the handler.
+REFUSALS = (
+    ("too-large", {"detail": {"error_type": "max_tokens_exceeded"}}),
+    ("too-large-systemone", PACKED_LIMIT),
+    ("unparsable", {"error": "a question needs 1 to 255 options"}),
+    ("parse-error", {"error": "unexpected token at position 12"}),
+    ("api-token", {"error": "missing api-token header"}),
+)
+
+
+def refusal_for(source: str, questions: dict) -> tuple[int, dict] | None:
+    """What the source's `mock:` marker makes this server answer, or None to answer normally."""
+    if "mock: small-pack" in source and len(questions) > SMALL_PACK_QUESTIONS:
+        return 400, PACKED_LIMIT
+    for marker, payload in REFUSALS:
+        # The marker's own boundary, so "too-large" does not answer for "too-large-systemone".
+        if re.search(rf"mock: {marker}(?![\w-])", source):
+            return 400, payload
+    return None
 
 
 def count_request() -> int:
@@ -205,18 +226,9 @@ class Handler(BaseHTTPRequestHandler):
                 if named_by("MOCK_TYPESAFE_HANG", number):
                     NEVER.wait()
                 status, payload = 200, {"model": model, "answers": answers, "usage": {"input_tokens": MOCK_TOKENS_PER_REQUEST, "output_tokens": MOCK_TOKENS_PER_REQUEST}}
-                if "mock: small-pack" in source and len(questions) > SMALL_PACK_QUESTIONS:
-                    status, payload = 400, {"error": "request exceeds the 16384-token packed limit"}
-                elif "mock: too-large-systemone" in source:
-                    status, payload = 400, {"error": "request exceeds the 16384-token packed limit"}
-                elif "mock: too-large" in source:
-                    status, payload = 400, {"detail": {"error_type": "max_tokens_exceeded"}}
-                elif "mock: unparsable" in source:
-                    status, payload = 400, {"error": "a question needs 1 to 255 options"}
-                elif "mock: parse-error" in source:
-                    status, payload = 400, {"error": "unexpected token at position 12"}
-                elif "mock: api-token" in source:
-                    status, payload = 400, {"error": "missing api-token header"}
+                refusal = refusal_for(source, questions)
+                if refusal is not None:
+                    status, payload = refusal
                 if "mock: unauthorized" in source or named_by("MOCK_TYPESAFE_REFUSE", number):
                     status, payload = 401, {"detail": "Invalid API key"}
             except (ValueError, UnicodeError, RecursionError) as error:
