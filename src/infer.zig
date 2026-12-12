@@ -230,7 +230,7 @@ pub const Inference = struct {
                 store_failure.restoreFailureReason(self.keep_failure[0..self.keep_failure_len]);
                 return err;
             }
-            job.too_large = tooLarge(job, err);
+            job.too_large = refusal.unit(job.unit, .{ .err = err, .sent = job.failed != null, .d = job.client_errors });
             if (job.too_large) continue;
             failure = try self.describe(job, err);
             advice = adviceFor(err);
@@ -259,7 +259,7 @@ pub const Inference = struct {
         self.ask(job, semaphore) catch |err| {
             if (err == error.Stopped) return;
             job.failed = err;
-            if (tooLarge(job, err)) self.acked.store(true, .monotonic);
+            if (refusal.unit(job.unit, .{ .err = err, .sent = job.failed != null, .d = job.client_errors })) self.acked.store(true, .monotonic);
             if (!self.acked.load(.monotonic) or err == error.ConnectionFailed) self.stopped.store(true, .monotonic);
         };
     }
@@ -302,7 +302,7 @@ pub const Inference = struct {
         semaphore.waitUncancelable(self.io);
         defer semaphore.post(self.io);
         var size = @min(count, job.pack);
-        while (true) {
+        while (size > 0) : (size /= 2) {
             if (self.stopped.load(.monotonic)) return error.Stopped;
             // What each attempt reports belongs to the request just sent: a status left from a
             // refused batch would let a later failure read as a size refusal, and a unit would go
@@ -310,10 +310,9 @@ pub const Inference = struct {
             job.client_errors.deinit();
             const sent = slots[start..ends[size - 1]];
             var response = self.client.systemOne(.{ .state = .{ .raw = job.state }, .questions = questions[0..size] }, .{ .diagnostics = &job.client_errors }) catch |err| {
-                if (size > 1 and refusal.request(job.client_errors, err)) {
-                    size /= 2;
-                    continue;
-                }
+                // Halving is the loop's own step, so a refusal carries on to the next size; only a
+                // batch of one is too large to send, and its error travels on.
+                if (size > 1 and refusal.unit(job.unit, .{ .err = err, .sent = true, .d = job.client_errors })) continue;
                 return err;
             };
             defer response.deinit();
@@ -326,6 +325,7 @@ pub const Inference = struct {
             try self.keep(job, sent);
             return ends[size - 1];
         }
+        unreachable;
     }
 
     /// Stores the fresh answers from one response before its request ends, so a run that is
@@ -458,15 +458,9 @@ pub const Inference = struct {
     }
 };
 
-/// Whether the server refused this unit for its size even sent as a single question, which no
-/// smaller batch can undo: its questions were not asked, and the rest of the run carries on.
-fn tooLarge(job: *const Job, err: anyerror) bool {
-    return refusal.unit(job.unit.path, job.unit.name, .{ .err = err, .asked = job.failed != null, .d = job.client_errors });
-}
-
-/// Writes the answers the server returned into the slots that batch named. A question the server
-/// didn't answer is left unanswered rather than asked forever.
+/// Writes the answers a response carried into the slots of the batch it answered.
 fn record(sent: []AnswerSlot, answers: []const tai.NamedAnswer) void {
+    if (sent.len == 0) assert.panic("recording {d} answers into a batch with no questions in it", .{answers.len});
     for (answers) |named| {
         const p = switch (named.answer) {
             .noul => |n| n.noul,
@@ -476,9 +470,14 @@ fn record(sent: []AnswerSlot, answers: []const tai.NamedAnswer) void {
             if (std.mem.eql(u8, slot.rule.name, named.name)) slot.answer = p;
         }
     }
+    // A question the server left out is marked asked, so it is not asked again forever: keep() reads
+    // that marking as its own promise that every question the response skipped is settled.
     for (sent) |*slot| if (slot.answer == null) {
         slot.known = true;
     };
+    for (sent) |slot| {
+        if (slot.answer == null) assert.panic("'{s}' was left unanswered and unmarked, so it would be asked again", .{slot.rule.name});
+    }
 }
 
 /// What to do about a request that failed, by what the server or connection said.
