@@ -133,10 +133,14 @@ test "--infer skips only a System One refusal that names a token limit, and stop
     const near_miss = try project.checkInferring(arena, io);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 74 }, near_miss.term);
     try expectOutput(near_miss.stderr, &.{ "could not judge", "missing api-token header" }, &.{});
+    // One fatal marker at a time: two in one project end the run at whichever the walker reaches
+    // first, and the other marker's sentence is never written.
+    try project.tmp.dir.deleteFile(io, "apitoken.py");
     try project.tmp.dir.writeFile(io, .{ .sub_path = "unparsable.py", .data = "def unparsable():\n    # mock: unparsable\n    return 1\n" });
     const malformed = try project.checkInferring(arena, io);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 74 }, malformed.term);
     try expectOutput(malformed.stderr, &.{ "could not judge", "a question needs 1 to 255 options" }, &.{});
+    try project.tmp.dir.deleteFile(io, "unparsable.py");
     try project.tmp.dir.writeFile(io, .{ .sub_path = "tricky.py", .data = "def tricky():\n    # mock: parse-error\n    return 1\n" });
     const tricky = try project.checkInferring(arena, io);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 74 }, tricky.term);
@@ -155,7 +159,7 @@ test "--infer splits a batch a server refuses for its size, and names only what 
     try project.tmp.dir.writeFile(io, .{ .sub_path = "smallpack.py", .data = "def smallpack(x):\n    # mock: small-pack\n    return x + 1\n" });
     const split = try project.checkInferring(arena, io);
     try std.testing.expectEqual(whole.term, split.term);
-    try expectOutput(split.stdout, &.{ "(jev-latest is 95% sure)" }, &.{"could not judge"});
+    try expectOutput(split.stdout, &.{"(jev-latest is 95% sure)"}, &.{ "could not judge" });
     try expectOutput(split.stderr, &.{}, &.{ "too large for one request", "could not judge" });
     // The server takes fewer questions than one batch holds, so this unit is judged rather than
     // named: it answers where the run before it answered nothing.
