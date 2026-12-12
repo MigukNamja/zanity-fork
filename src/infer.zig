@@ -445,14 +445,30 @@ pub const Inference = struct {
     }
 };
 
-/// Whether the server refused a request for its size: HTTP 413, or Jev's max_tokens_exceeded.
+/// Whether the server refused a request for its size: HTTP 413, Jev's max_tokens_exceeded, or a
+/// System One server's account of one unit too long for the limit it was given.
 fn tooLarge(job: *const Job, err: anyerror) bool {
     if (job.failed == null) assert.panic("{s}: asking whether '{s}' was too large to send, though its request succeeded; call tooLarge() only after a failed request", .{ job.unit.path, job.unit.name });
     const d = job.client_errors;
     if (d.status == .payload_too_large) return true;
-    const refused = err == error.BadRequest and std.mem.indexOf(u8, d.body, "max_tokens_exceeded") != null;
+    const refused = err == error.BadRequest and saysTooLarge(d.body);
     if (refused and d.status != .bad_request) assert.panic("{s}: '{s}' was refused as too large with HTTP {d}, not 400; tai reports BadRequest only for 400", .{ job.unit.path, job.unit.name, if (d.status) |s| @backingInt(s) else 0 });
     return refused;
+}
+
+/// Whether a 400's body says one request was too long. A System One server (Kapitsa) answers 400
+/// with its own sentence rather than an error type, naming the limit the request went past: "state
+/// exceeds N tokens", "question branch exceeds the N-token row limit", "request exceeds the N-token
+/// packed limit" and `question "q" is N tokens, above the N-token limit`. Each is matched as
+/// written, so a 400 about a shape, a key, or a body that failed to parse is never read as a size.
+/// The two refusals that name the context's last usable position and end "(raise --context)" stay
+/// fatal on purpose: they mean the server was started with limits above its own context, which no
+/// smaller unit fixes, so the run should stop and show that advice rather than skip a unit.
+fn saysTooLarge(body: []const u8) bool {
+    for ([_][]const u8{ "max_tokens_exceeded", "state exceeds ", "token row limit", "token packed limit", "token limit" }) |phrase| {
+        if (std.mem.indexOf(u8, body, phrase) != null) return true;
+    }
+    return false;
 }
 
 /// What to do about a request that failed, by what the server or connection said.

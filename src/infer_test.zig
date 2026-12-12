@@ -114,6 +114,31 @@ test "--infer names a unit too large to send and keeps every other answer, but s
     try expectOutput(locked.stderr, &.{ "could not judge", "Unauthorized (HTTP 401", "Check the API key in TYPESAFE_API_KEY" }, &.{"Check TYPESAFE_BASE_URL"});
 }
 
+test "--infer skips a unit a System One server refuses for its size, and still fails on one it cannot read" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var project = try InferRun.initInferRun(arena, io);
+    defer project.tmp.cleanup();
+    defer project.mock.child.kill(io);
+    const whole = try project.checkInferring(arena, io);
+    try project.tmp.dir.writeFile(io, .{ .sub_path = "systemone.py", .data = "def systemone():\n    # mock: too-large-systemone\n    return 1\n" });
+    const skipped = try project.checkInferring(arena, io);
+    try std.testing.expectEqual(whole.term, skipped.term);
+    try std.testing.expectEqual(std.mem.count(u8, whole.stdout, "(jev-latest is"), std.mem.count(u8, skipped.stdout, "(jev-latest is"));
+    try expectOutput(skipped.stdout, &.{"(jev-latest is 95% sure)"}, &.{});
+    try expectOutput(skipped.stderr, &.{ "zanity: jev-latest refused 'systemone' in systemone.py as too large for one request", "so its questions were not asked; split it" }, &.{"could not judge"});
+    try project.tmp.dir.writeFile(io, .{ .sub_path = "unparsable.py", .data = "def unparsable():\n    # mock: unparsable\n    return 1\n" });
+    const malformed = try project.checkInferring(arena, io);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 74 }, malformed.term);
+    try expectOutput(malformed.stderr, &.{ "could not judge", "a question needs 1 to 255 options" }, &.{});
+    try project.tmp.dir.writeFile(io, .{ .sub_path = "tricky.py", .data = "def tricky():\n    # mock: parse-error\n    return 1\n" });
+    const tricky = try project.checkInferring(arena, io);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 74 }, tricky.term);
+    try expectOutput(tricky.stderr, &.{ "could not judge", "unexpected token at position 12" }, &.{});
+}
+
 test "--infer stops asking once a request fails before the server has answered any" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

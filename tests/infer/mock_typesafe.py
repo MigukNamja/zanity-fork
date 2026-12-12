@@ -3,8 +3,12 @@
 Answers each noul question from markers in the source of the function, file, setting line or project
 files it is about: a comment
 `judge: <rule>` makes that rule's question answer 0.95, anything else 0.05.
-`mock: too-large` refuses the request as Jev refuses one over its input limit, and
-`mock: unauthorized` refuses it as a wrong key is refused.
+`mock: too-large` refuses the request as Jev refuses one over its input limit,
+`mock: too-large-systemone` refuses it the way a System One server does, a 400 carrying its own
+sentence about the packed limit rather than an error type,
+`mock: unparsable` refuses it as a server refuses a request it cannot make sense of,
+`mock: parse-error` refuses it as a parser refuses a body whose text looks like a token position,
+and `mock: unauthorized` refuses it as a wrong key is refused.
 While the file named by MOCK_TYPESAFE_REFUSE holds a number N, the Nth request is refused that way.
 While the file named by MOCK_TYPESAFE_HANG holds a number N, the Nth request is never answered,
 so a test can stop zanity while it waits.
@@ -162,7 +166,7 @@ class Handler(BaseHTTPRequestHandler):
     def reply_json(self, status: int, payload: dict) -> None:
         """Write the fixture's standard JSON response; socket failures propagate to do_POST."""
         assert 200 <= status <= 599, f"invalid mock HTTP status {status}; use a standard success or error status"
-        assert "detail" in payload or {"model", "answers", "usage"} <= payload.keys(), f"mock reply fields {sorted(payload)} lack error detail or model/answers/usage; build a System One response"
+        assert "detail" in payload or "error" in payload or {"model", "answers", "usage"} <= payload.keys(), f"mock reply fields {sorted(payload)} lack error detail or model/answers/usage; build a System One response, whose error is a detail for TypeSafe and an error for a System One server"
         reply = json.dumps(payload).encode()
         response_bytes = len(reply)
         self.connection.settimeout(BODY_TIMEOUT_SECONDS)
@@ -194,8 +198,14 @@ class Handler(BaseHTTPRequestHandler):
                 if named_by("MOCK_TYPESAFE_HANG", number):
                     NEVER.wait()
                 status, payload = 200, {"model": model, "answers": answers, "usage": {"input_tokens": MOCK_TOKENS_PER_REQUEST, "output_tokens": MOCK_TOKENS_PER_REQUEST}}
-                if "mock: too-large" in source:
+                if "mock: too-large-systemone" in source:
+                    status, payload = 400, {"error": "request exceeds the 16384-token packed limit"}
+                elif "mock: too-large" in source:
                     status, payload = 400, {"detail": {"error_type": "max_tokens_exceeded"}}
+                elif "mock: unparsable" in source:
+                    status, payload = 400, {"error": "a question needs 1 to 255 options"}
+                elif "mock: parse-error" in source:
+                    status, payload = 400, {"error": "unexpected token at position 12"}
                 if "mock: unauthorized" in source or named_by("MOCK_TYPESAFE_REFUSE", number):
                     status, payload = 401, {"detail": "Invalid API key"}
             except (ValueError, UnicodeError, RecursionError) as error:
