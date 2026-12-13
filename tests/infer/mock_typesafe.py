@@ -3,7 +3,12 @@
 Answers each noul question from markers in the source of the function, file, setting line or project
 files it is about: a comment
 `judge: <rule>` makes that rule's question answer 0.95, anything else 0.05.
-`mock: too-large` refuses the request as Jev refuses one over its input limit, and
+`mock: too-large` refuses the request as Jev refuses one over its input limit,
+`mock: too-large-systemone` refuses it the way a System One server does, a 400 carrying its own
+sentence about the packed limit rather than an error type,
+`mock: api-token` refuses it with a token in the sentence and no limit named in it,
+`mock: parse-error` refuses it as a parser refuses a body whose text looks like a token position,
+`mock: unparsable` refuses it as a server refuses a request it cannot make sense of, and
 `mock: unauthorized` refuses it as a wrong key is refused.
 While the file named by MOCK_TYPESAFE_REFUSE holds a number N, the Nth request is refused that way.
 While the file named by MOCK_TYPESAFE_HANG holds a number N, the Nth request is never answered,
@@ -23,6 +28,27 @@ import time
 from http.server import BaseHTTPRequestHandler
 
 from loopback import LoopbackServer
+
+PACKED_LIMIT = {"error": "request exceeds the 16384-token packed limit"}
+REFUSALS = (
+    ("too-large-systemone", PACKED_LIMIT),
+    ("api-token", {"error": "missing api-token header"}),
+    ("parse-error", {"error": "unexpected token at position 12"}),
+    ("unparsable", {"error": "a question needs 1 to 255 options"}),
+)
+
+
+def refusal_for(source: str) -> tuple[int, dict] | None:
+    """What the source's `mock:` marker makes this server answer, or None to answer normally.
+
+    A System One server says no in its own sentence, under `error` rather than `detail`, so a table
+    of markers checks a client's reading of one refusal against the next without lengthening the
+    handler, and each marker's trailing boundary keeps "too-large" answering only for itself.
+    """
+    for marker, payload in REFUSALS:
+        if re.search(rf"mock: {marker}(?![\w-])", source):
+            return 400, payload
+    return None
 
 
 # The real caller batches at most 64 questions. Larger requests indicate a broken test/client.
@@ -162,7 +188,7 @@ class Handler(BaseHTTPRequestHandler):
     def reply_json(self, status: int, payload: dict) -> None:
         """Write the fixture's standard JSON response; socket failures propagate to do_POST."""
         assert 200 <= status <= 599, f"invalid mock HTTP status {status}; use a standard success or error status"
-        assert "detail" in payload or {"model", "answers", "usage"} <= payload.keys(), f"mock reply fields {sorted(payload)} lack error detail or model/answers/usage; build a System One response"
+        assert "detail" in payload or "error" in payload or {"model", "answers", "usage"} <= payload.keys(), f"mock reply fields {sorted(payload)} lack error detail or model/answers/usage; build a System One response, whose error is a detail for TypeSafe and an error for a System One server"
         reply = json.dumps(payload).encode()
         response_bytes = len(reply)
         self.connection.settimeout(BODY_TIMEOUT_SECONDS)
@@ -194,8 +220,11 @@ class Handler(BaseHTTPRequestHandler):
                 if named_by("MOCK_TYPESAFE_HANG", number):
                     NEVER.wait()
                 status, payload = 200, {"model": model, "answers": answers, "usage": {"input_tokens": MOCK_TOKENS_PER_REQUEST, "output_tokens": MOCK_TOKENS_PER_REQUEST}}
-                if "mock: too-large" in source:
+                if re.search(r"mock: too-large(?![\w-])", source):
                     status, payload = 400, {"detail": {"error_type": "max_tokens_exceeded"}}
+                refusal = refusal_for(source)
+                if refusal is not None:
+                    status, payload = refusal
                 if "mock: unauthorized" in source or named_by("MOCK_TYPESAFE_REFUSE", number):
                     status, payload = 401, {"detail": "Invalid API key"}
             except (ValueError, UnicodeError, RecursionError) as error:
