@@ -14,11 +14,11 @@ pub const Attempt = struct {
     d: tai.Client.Diagnostics = .{},
 };
 
-/// Whether the server refused `which` for its size: HTTP 413, Jev's max_tokens_exceeded, or a
-/// System One server naming an "N-token limit" a request went past. Both halves of the wording are
-/// wanted: a 400 that mentions "api-token" says nothing about size, and a unit split or skipped on
-/// it would be lost silently. A unit refused even as a single question cannot fit a smaller batch,
-/// so its questions go unasked and the rest of the run carries on.
+/// Whether the server refused `which`, a unit of the --infer run, for its size: HTTP 413, Jev's
+/// max_tokens_exceeded, or a System One server naming an "N-token limit" a request went past. Both
+/// halves of the wording are wanted: a 400 that mentions "api-token" says nothing about size, and
+/// a unit split or skipped on it would be lost silently. A unit refused even as a single question
+/// cannot fit a smaller batch, so its questions go unasked and the rest of the run carries on.
 pub fn unit(which: *const facts.Unit, f: Attempt) bool {
     if (!f.sent) assert.panic("{s}: asking whether '{s}' was too large to send, though its request succeeded; call unit() only after a failed request", .{ which.path, which.name });
     if (f.d.status == .payload_too_large) return true;
