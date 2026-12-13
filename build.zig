@@ -269,7 +269,6 @@ fn addCi(b: *std.Build, tests: *std.Build.Step, integration: *std.Build.Step, za
     // Checked, so it runs alongside the tests rather than holding the stderr lock, and rerun
     // every time, since the repository it reads is not among the step's inputs.
     self_check.expectExitCode(0);
-    self_check.stdout_tee = true;
     self_check.has_side_effects = true;
     ci.dependOn(&self_check.step);
     for (generated_checks) |generated| {
