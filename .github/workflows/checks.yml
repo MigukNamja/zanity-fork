@@ -60,7 +60,26 @@ jobs:
           path: ~/.cache/zanity-semantic
           key: zanity-semantic-${{ runner.os }}-${{ runner.arch }}-b12506-6ea3e3a
       - name: zig build ci, naming the test steps it includes
+        id: checks
         run: zig build test test-integration ci --summary all ${{ runner.os == 'Linux' && '-Dsemantic' || '' }}
+      # TEMPORARY, to come out once it has named the warning: the check above writes findings to
+      # stdout, which zig's run step captures and does not print, so this leg has failed on a
+      # finding the log never showed. This reruns the same check outside that capture. -Doptimize=debug
+      # matches the binary it checks with: build.zig installs zanity ReleaseSafe and tests the Debug
+      # one, and CI passes no -Doptimize, so the two differ unless this names the mode.
+      - name: Self-check findings (temporary)
+        if: failure() && steps.checks.outcome == 'failure' && runner.os == 'Linux'
+        timeout-minutes: 30
+        run: |
+          curl -s -o /dev/null -w 'semantic health=%{http_code}\n' "http://127.0.0.1:${ZANITY_SEMANTIC_PORT:-8080}/health"
+          zig build -Doptimize=debug install --prefix "$RUNNER_TEMP/zanity"
+          git status --porcelain
+          set +e
+          "$RUNNER_TEMP/zanity/bin/zanity" check . --production --fail-on warning --all --semantic --json > "$RUNNER_TEMP/findings.json"
+          rc=$?
+          echo "rc=$rc"
+          cat "$RUNNER_TEMP/findings.json"
+          exit 0
       # Saved even when a check fails, so the answers it paid for are not asked again.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: always()
