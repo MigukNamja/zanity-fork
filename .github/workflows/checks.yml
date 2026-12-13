@@ -75,7 +75,7 @@ jobs:
           zig build -Doptimize=debug install --prefix "$RUNNER_TEMP/zanity"
           git status --porcelain
           set +e
-          "$RUNNER_TEMP/zanity/bin/zanity" check . --production --fail-on warning --all --semantic --json > "$RUNNER_TEMP/findings.json"
+          "$RUNNER_TEMP/zanity/bin/zanity" check . --production --fail-on warning --semantic --json > "$RUNNER_TEMP/findings.json"
           rc=$?
           echo "rc=$rc"
           cat "$RUNNER_TEMP/findings.json"
