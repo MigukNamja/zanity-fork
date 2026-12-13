@@ -114,6 +114,72 @@ test "--infer names a unit too large to send and keeps every other answer, but s
     try expectOutput(locked.stderr, &.{ "could not judge", "Unauthorized (HTTP 401", "Check the API key in TYPESAFE_API_KEY" }, &.{"Check TYPESAFE_BASE_URL"});
 }
 
+test "--infer skips only a System One refusal that names a token limit, and stops on every other" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var project = try InferRun.initInferRun(arena, io);
+    defer project.tmp.cleanup();
+    defer project.mock.child.kill(io);
+    const whole = try project.checkInferring(arena, io);
+    try project.tmp.dir.writeFile(io, .{ .sub_path = "systemone.py", .data = "def systemone():\n    # mock: too-large-systemone\n    return 1\n" });
+    const skipped = try project.checkInferring(arena, io);
+    try std.testing.expectEqual(whole.term, skipped.term);
+    try std.testing.expectEqual(std.mem.count(u8, whole.stdout, "(jev-latest is"), std.mem.count(u8, skipped.stdout, "(jev-latest is"));
+    try expectOutput(skipped.stdout, &.{"(jev-latest is 95% sure)"}, &.{});
+    try expectOutput(skipped.stderr, &.{ "zanity: jev-latest refused 'systemone' in systemone.py as too large for one request", "so its questions were not asked; split it" }, &.{"could not judge"});
+    try project.tmp.dir.writeFile(io, .{ .sub_path = "apitoken.py", .data = "def apitoken():\n    # mock: api-token\n    return 1\n" });
+    const near_miss = try project.checkInferring(arena, io);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 74 }, near_miss.term);
+    try expectOutput(near_miss.stderr, &.{ "could not judge", "missing api-token header" }, &.{});
+    // One fatal marker at a time: two in one project end the run at whichever the walker reaches
+    // first, and the other marker's sentence is never written.
+    try project.tmp.dir.deleteFile(io, "apitoken.py");
+    try project.tmp.dir.writeFile(io, .{ .sub_path = "unparsable.py", .data = "def unparsable():\n    # mock: unparsable\n    return 1\n" });
+    const malformed = try project.checkInferring(arena, io);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 74 }, malformed.term);
+    try expectOutput(malformed.stderr, &.{ "could not judge", "a question needs 1 to 255 options" }, &.{});
+    try project.tmp.dir.deleteFile(io, "unparsable.py");
+    try project.tmp.dir.writeFile(io, .{ .sub_path = "tricky.py", .data = "def tricky():\n    # mock: parse-error\n    return 1\n" });
+    const tricky = try project.checkInferring(arena, io);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 74 }, tricky.term);
+    try expectOutput(tricky.stderr, &.{ "could not judge", "unexpected token at position 12" }, &.{});
+}
+
+test "--infer splits a batch a server refuses for its size, and names only what one question cannot carry" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var project = try InferRun.initInferRun(arena, io);
+    defer project.tmp.cleanup();
+    defer project.mock.child.kill(io);
+    const whole = try project.checkInferring(arena, io);
+    try project.tmp.dir.writeFile(io, .{ .sub_path = "smallpack.py", .data = "def smallpack(x):\n    # mock: small-pack\n    return x + 1\n" });
+    const split = try project.checkInferring(arena, io);
+    try std.testing.expectEqual(whole.term, split.term);
+    try expectOutput(split.stdout, &.{"(jev-latest is 95% sure)"}, &.{"could not judge"});
+    try expectOutput(split.stderr, &.{}, &.{ "too large for one request", "could not judge" });
+    // The log records what was sent, not what the server made of it, so a batch the server
+    // refused is indistinguishable from one it took. What holds whatever order the batches land
+    // in is that a plain function carries more questions than the server takes in one request,
+    // yet only one attempt at the unit goes past what the server takes; a client that kept
+    // sending the whole unit would be refused it and have this unit named too large.
+    const requests = try project.tmp.dir.readFileAlloc(io, "requests.log", arena, .unlimited);
+    var batches: usize = 0;
+    var over: usize = 0;
+    var asked = std.mem.tokenizeScalar(u8, requests, '\n');
+    while (asked.next()) |request| {
+        const logged = try std.json.parseFromSliceLeaky(struct { function: []const u8, questions: []const []const u8 }, arena, request, .{ .ignore_unknown_fields = true });
+        if (std.mem.indexOf(u8, logged.function, "def smallpack") == null) continue;
+        batches += 1;
+        if (logged.questions.len > 32) over += 1;
+    }
+    try std.testing.expect(batches > 1);
+    try std.testing.expectEqual(@as(usize, 1), over);
+}
+
 test "--infer stops asking once a request fails before the server has answered any" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

@@ -3,8 +3,15 @@
 Answers each noul question from markers in the source of the function, file, setting line or project
 files it is about: a comment
 `judge: <rule>` makes that rule's question answer 0.95, anything else 0.05.
-`mock: too-large` refuses the request as Jev refuses one over its input limit, and
-`mock: unauthorized` refuses it as a wrong key is refused.
+`mock: too-large` refuses the request as Jev refuses one over its input limit,
+`mock: too-large-systemone` refuses it the way a System One server does, a 400 carrying its own
+sentence about the packed limit rather than an error type,
+`mock: small-pack` refuses a batch of more than SMALL_PACK_QUESTIONS questions, as a server that
+charges the unit's state once per question does, so the client has to send the batch in pieces,
+`mock: unparsable` refuses it as a server refuses a request it cannot make sense of,
+`mock: parse-error` refuses it as a parser refuses a body whose text looks like a token position,
+`mock: api-token` refuses it with a token in the sentence and no limit named in it,
+and `mock: unauthorized` refuses it as a wrong key is refused.
 While the file named by MOCK_TYPESAFE_REFUSE holds a number N, the Nth request is refused that way.
 While the file named by MOCK_TYPESAFE_HANG holds a number N, the Nth request is never answered,
 so a test can stop zanity while it waits.
@@ -27,6 +34,10 @@ from loopback import LoopbackServer
 
 # The real caller batches at most 64 questions. Larger requests indicate a broken test/client.
 MAX_QUESTIONS = 64
+# What a server that charges its state once per question can take in one request. A batch over it
+# is refused, so a client that splits its batches gets its questions asked and one that does not
+# has its unit named as too large.
+SMALL_PACK_QUESTIONS = 32
 MAX_REQUEST_BYTES = 16 * 1024 * 1024
 BODY_TIMEOUT_SECONDS = 30
 SOURCE_FIELDS = ("function", "line", "files", "repeated", "source")
@@ -39,6 +50,27 @@ LOG_LOCK = threading.Lock()
 # Never set: the request MOCK_TYPESAFE_HANG names waits on it until the mock exits.
 NEVER = threading.Event()
 REQUESTS = [0]
+PACKED_LIMIT = {"error": "request exceeds the 16384-token packed limit"}
+# What each `mock:` marker makes the server answer with. A table rather than a branch each, so a
+# client's reading of one refusal is checked against the next without lengthening the handler.
+REFUSALS = (
+    ("too-large", {"detail": {"error_type": "max_tokens_exceeded"}}),
+    ("too-large-systemone", PACKED_LIMIT),
+    ("unparsable", {"error": "a question needs 1 to 255 options"}),
+    ("parse-error", {"error": "unexpected token at position 12"}),
+    ("api-token", {"error": "missing api-token header"}),
+)
+
+
+def refusal_for(source: str, questions: dict) -> tuple[int, dict] | None:
+    """What the source's `mock:` marker makes this server answer, or None to answer normally."""
+    if "mock: small-pack" in source and len(questions) > SMALL_PACK_QUESTIONS:
+        return 400, PACKED_LIMIT
+    for marker, payload in REFUSALS:
+        # The marker's own boundary, so "too-large" does not answer for "too-large-systemone".
+        if re.search(rf"mock: {marker}(?![\w-])", source):
+            return 400, payload
+    return None
 
 
 def count_request() -> int:
@@ -162,7 +194,7 @@ class Handler(BaseHTTPRequestHandler):
     def reply_json(self, status: int, payload: dict) -> None:
         """Write the fixture's standard JSON response; socket failures propagate to do_POST."""
         assert 200 <= status <= 599, f"invalid mock HTTP status {status}; use a standard success or error status"
-        assert "detail" in payload or {"model", "answers", "usage"} <= payload.keys(), f"mock reply fields {sorted(payload)} lack error detail or model/answers/usage; build a System One response"
+        assert "detail" in payload or "error" in payload or {"model", "answers", "usage"} <= payload.keys(), f"mock reply fields {sorted(payload)} lack error detail or model/answers/usage; build a System One response, whose error is a detail for TypeSafe and an error for a System One server"
         reply = json.dumps(payload).encode()
         response_bytes = len(reply)
         self.connection.settimeout(BODY_TIMEOUT_SECONDS)
@@ -194,8 +226,9 @@ class Handler(BaseHTTPRequestHandler):
                 if named_by("MOCK_TYPESAFE_HANG", number):
                     NEVER.wait()
                 status, payload = 200, {"model": model, "answers": answers, "usage": {"input_tokens": MOCK_TOKENS_PER_REQUEST, "output_tokens": MOCK_TOKENS_PER_REQUEST}}
-                if "mock: too-large" in source:
-                    status, payload = 400, {"detail": {"error_type": "max_tokens_exceeded"}}
+                refusal = refusal_for(source, questions)
+                if refusal is not None:
+                    status, payload = refusal
                 if "mock: unauthorized" in source or named_by("MOCK_TYPESAFE_REFUSE", number):
                     status, payload = 401, {"detail": "Invalid API key"}
             except (ValueError, UnicodeError, RecursionError) as error:
