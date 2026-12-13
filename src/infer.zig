@@ -17,7 +17,6 @@ const store = @import("store.zig");
 const store_failure = @import("store_failure.zig");
 const language = @import("language.zig");
 const scope = @import("infer_questions.zig");
-const refusal = @import("refusal.zig");
 /// How often --infer progress is redrawn.
 const progress_ms = 100;
 /// A day of progress redraws, the longest one run is watched.
@@ -230,7 +229,7 @@ pub const Inference = struct {
                 store_failure.restoreFailureReason(self.keep_failure[0..self.keep_failure_len]);
                 return err;
             }
-            job.too_large = refusal.unit(job.unit, .{ .err = err, .sent = job.failed != null, .d = job.client_errors });
+            job.too_large = tooLarge(job, err);
             if (job.too_large) continue;
             failure = try self.describe(job, err);
             advice = adviceFor(err);
@@ -259,7 +258,7 @@ pub const Inference = struct {
         self.ask(job, semaphore) catch |err| {
             if (err == error.Stopped) return;
             job.failed = err;
-            if (refusal.unit(job.unit, .{ .err = err, .sent = job.failed != null, .d = job.client_errors })) self.acked.store(true, .monotonic);
+            if (tooLarge(job, err)) self.acked.store(true, .monotonic);
             if (!self.acked.load(.monotonic) or err == error.ConnectionFailed) self.stopped.store(true, .monotonic);
         };
     }
@@ -312,7 +311,7 @@ pub const Inference = struct {
             var response = self.client.systemOne(.{ .state = .{ .raw = job.state }, .questions = questions[0..size] }, .{ .diagnostics = &job.client_errors }) catch |err| {
                 // Halving is the loop's own step, so a refusal carries on to the next size; only a
                 // batch of one is too large to send, and its error travels on.
-                if (size > 1 and refusal.unit(job.unit, .{ .err = err, .sent = true, .d = job.client_errors })) continue;
+                if (size > 1 and tooLarge(job, err)) continue;
                 return err;
             };
             defer response.deinit();
@@ -475,9 +474,19 @@ fn record(sent: []AnswerSlot, answers: []const tai.NamedAnswer) void {
     for (sent) |*slot| if (slot.answer == null) {
         slot.known = true;
     };
-    for (sent) |slot| {
-        if (slot.answer == null) assert.panic("'{s}' was left unanswered and unmarked, so it would be asked again", .{slot.rule.name});
-    }
+}
+
+/// Whether the server refused a request for its size: HTTP 413, Jev's max_tokens_exceeded, or a
+/// System One server naming an "N-token limit" the request went past. Asked about a request that
+/// failed, and what tai recorded of it. Both halves of that wording are wanted: a 400 that mentions
+/// "api-token" says nothing about size, and a unit split or skipped on that would be lost silently.
+fn tooLarge(job: *const Job, err: anyerror) bool {
+    const d = job.client_errors;
+    if (d.status == .payload_too_large) return true;
+    const named = std.mem.indexOf(u8, d.body, "-token") != null and std.mem.indexOf(u8, d.body, "limit") != null;
+    const refused = err == error.BadRequest and (std.mem.indexOf(u8, d.body, "max_tokens_exceeded") != null or named);
+    if (refused and d.status != .bad_request) assert.panic("{s}: '{s}' was refused as too large with HTTP {d}, not 400; tai reports BadRequest only for 400", .{ job.unit.path, job.unit.name, if (d.status) |s| @backingInt(s) else 0 });
+    return refused;
 }
 
 /// What to do about a request that failed, by what the server or connection said.
