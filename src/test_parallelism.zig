@@ -83,7 +83,12 @@ fn settingValue(line: []const u8, key: []const u8) ?[]const u8 {
 fn commandValue(line: []const u8) []const u8 {
     if (std.mem.indexOfScalar(u8, line, '\n') != null) assert.panic("a command setting must be one line", .{});
     const trimmed = std.mem.trimStart(u8, line, " \t-");
-    const value = if (std.mem.startsWith(u8, trimmed, "run:")) trimmed[4..] else if (std.mem.startsWith(u8, trimmed, "\"")) release_text.afterKey(trimmed[(std.mem.indexOfScalarPos(u8, trimmed, 1, '"') orelse 0) + 1 ..]) orelse trimmed else trimmed;
+    const quoted = std.mem.startsWith(u8, trimmed, "\"");
+    const tail = if (!quoted) trimmed else trimmed[(std.mem.indexOfScalarPos(u8, trimmed, 1, '"') orelse 0) + 1 ..];
+    // A line whose whole value is one quoted string, as a shell array element or a bare path argument
+    // is, leaves no tail for afterKey() to read, and afterKey() refuses an empty setting; the line's
+    // own text is then the command, which is what afterKey()'s null already means.
+    const value = if (std.mem.startsWith(u8, trimmed, "run:")) trimmed[4..] else if (quoted and tail.len > 0) release_text.afterKey(tail) orelse trimmed else trimmed;
     const command = std.mem.trim(u8, value, " \t\"',");
     if (command.len > line.len) assert.panic("extracted {d} command bytes from a {d} byte line; only remove delimiters", .{ command.len, line.len });
     return command;
