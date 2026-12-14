@@ -2,6 +2,7 @@
 "bin/afk.sh"
   "a"
 "a" # c
+"
 "a" "b"
 "bin/afk.sh" tail
 x="bin/afk.sh"
